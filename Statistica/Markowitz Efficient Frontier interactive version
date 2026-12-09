@@ -1,0 +1,258 @@
+import numpy as np
+import pandas as pd
+import yfinance as yf
+from scipy.optimize import minimize
+import matplotlib.pyplot as plt
+
+# Se la lista è vuota, attiva l'input interattivo (ottimo per terminale)
+TICKERS = [] 
+
+if not TICKERS:
+    val = "1"
+    while val != "0":
+        val = input("Inserisci il ticker (o 0 per finire): ")
+        if val != "0" and val.strip() != "":
+            TICKERS.append(val.upper())
+#note to add yfinance to kernel through pip install 
+PERIOD = "2y"           # in anni, possiamo mettere pure max 
+ROLLING_WINDOW = 30     # finestra in giorni di borsa per la volatilità rolling
+RF = 0.025              # tasso risk-free annuo 
+MIN_WEIGHT = 0.0        # peso minimo per singolo asset
+MAX_WEIGHT = 0.30       # peso massimo per singolo asset 
+N_PORTFOLIOS = 10000    # numero di portafogli casuali da simulare
+SEED = 42               #posso mettere diversi seed, se voglio cambiare diversi parametri
+#e vedere cosa cambia usando gli stessi portoflios simulati altrimenti metto None e genera tot portoflio diversi ogni volta
+TRADING_DAYS = 252   #rendimento annuo scala linearmente (*trading days), volatilità annua con la radice quadrata e la matrice di covarianza annua scala linearmente
+
+
+def validate_weight_bounds(n: int, min_w: float, max_w: float):
+    if min_w < 0.0 or max_w > 1.0 or min_w > max_w:
+        raise ValueError("MIN_WEIGHT e MAX_WEIGHT devono essere tra 0.0 e 1.0 con MIN_WEIGHT <= MAX_WEIGHT.")
+    if n * max_w < 1.0 - 1e-9:
+        raise ValueError(f"Con {n} asset, MAX_WEIGHT={max_w:.2f} è troppo basso: serve almeno {1.0/n:.2f}.")
+    if n * min_w > 1.0 + 1e-9:
+        raise ValueError(f"Con {n} asset, MIN_WEIGHT={min_w:.2f} è troppo alto.")
+
+
+def fetch_prices(tickers, period="2y"):
+    """Scarica direttamente i prezzi di chiusura rettificati per il periodo scelto."""
+    df = yf.download(tickers, period=period, auto_adjust=True, progress=False)
+    if df.empty:
+        raise ValueError("Nessun dato scaricato. Controlla i ticker.")
+
+    if isinstance(df.columns, pd.MultiIndex):
+        prices = df["Close"].copy()
+    else:
+        prices = df[["Close"]].copy()
+        prices.columns = [tickers[0]]
+
+    prices = prices.dropna(how="all", axis=1).dropna(how="any")
+    if prices.shape[1] < 2:
+        raise ValueError("Servono almeno 2 ticker validi.")
+    return prices
+
+
+def compute_metrics(prices, rolling_window=30):
+    log_returns = np.log(prices / prices.shift(1)).dropna()
+    ann_return = log_returns.mean() * TRADING_DAYS
+    ann_vol = log_returns.std() * np.sqrt(TRADING_DAYS)
+    rolling_vol = log_returns.rolling(window=rolling_window).std() * np.sqrt(TRADING_DAYS)
+    cov_ann = log_returns.cov() * TRADING_DAYS
+
+    summary = pd.DataFrame({
+        "Ultimo Prezzo": prices.iloc[-1],
+        "Rend. Annuo (%)": ann_return * 100,
+        "Volatilità Ann. (%)": ann_vol * 100,
+        f"Vol. Rolling {rolling_window}g (%)": rolling_vol.iloc[-1] * 100,
+    })
+    return log_returns, cov_ann, rolling_vol, summary
+
+
+def project_bounded_simplex(w: np.ndarray, min_w: float, max_w: float) -> np.ndarray:
+    """Proietta un vettore w su {x : sum(x) = 1, min_w <= x_i <= max_w}."""
+    lo = np.min(w) - max_w - 1.0
+    hi = np.max(w) - min_w + 1.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        s = np.sum(np.clip(w - mid, min_w, max_w))
+        if s > 1.0:
+            lo = mid
+        else:
+            hi = mid
+    proj = np.clip(w - 0.5 * (lo + hi), min_w, max_w)
+    diff = 1.0 - np.sum(proj)
+    if abs(diff) > 1e-12:
+        free = (proj > min_w + 1e-12) & (proj < max_w - 1e-12)
+        if np.any(free):
+            proj[free] += diff / np.sum(free)
+    return proj
+
+
+def simulate_random_portfolios(mu: np.ndarray, cov: np.ndarray, n_portfolios: int, min_w: float, max_w: float, seed: int = 42):
+    rng = np.random.default_rng(seed)
+    n = len(mu)
+    alphas = rng.uniform(0.3, 3.0, size=(n_portfolios, 1))
+    raw = rng.dirichlet(np.ones(n), size=n_portfolios) ** alphas
+    raw = raw / np.sum(raw, axis=1, keepdims=True)
+
+    weights = np.array([project_bounded_simplex(row, min_w, max_w) for row in raw])
+    rets = weights @ mu
+    vols = np.sqrt(np.einsum("ni,ij,nj->n", weights, cov, weights))
+    return vols, rets, weights
+
+
+def feasible_return_range(mu: np.ndarray, min_w: float, max_w: float):
+    n = len(mu)
+    w0 = np.full(n, 1.0 / n)
+    bounds = [(min_w, max_w)] * n
+    cons = [{"type": "eq", "fun": lambda w: np.sum(w) - 1.0}]
+    res_min = minimize(lambda w: float(w @ mu), x0=w0, method="SLSQP", bounds=bounds, constraints=cons)
+    res_max = minimize(lambda w: -float(w @ mu), x0=w0, method="SLSQP", bounds=bounds, constraints=cons)
+    return float(res_min.fun), float(-res_max.fun)
+
+
+def optimize_constrained_target(mu: np.ndarray, cov: np.ndarray, target_return: float, min_w: float, max_w: float):
+    n = len(mu)
+    w0 = np.full(n, 1.0 / n)
+    bounds = [(min_w, max_w)] * n
+    constraints = [
+        {"type": "eq", "fun": lambda w: np.sum(w) - 1.0},
+        {"type": "eq", "fun": lambda w: float(w @ mu) - target_return},
+    ]
+    res = minimize(
+        lambda w: float(w @ cov @ w),
+        x0=w0,
+        method="SLSQP",
+        bounds=bounds,
+        constraints=constraints,
+        options={"ftol": 1e-12, "maxiter": 1000},
+    )
+    return res.x, float(np.sqrt(max(res.fun, 0.0)))
+
+
+def max_sharpe_constrained(mu: np.ndarray, cov: np.ndarray, rf: float, min_w: float, max_w: float):
+    n = len(mu)
+    w0 = np.full(n, 1.0 / n)
+    bounds = [(min_w, max_w)] * n
+    constraints = [{"type": "eq", "fun": lambda w: np.sum(w) - 1.0}]
+
+    def neg_sharpe(w):
+        ret = float(w @ mu)
+        vol = float(np.sqrt(max(float(w @ cov @ w), 1e-16)))
+        return -(ret - rf) / vol
+
+    res = minimize(neg_sharpe, x0=w0, method="SLSQP", bounds=bounds, constraints=constraints)
+    w_opt = res.x
+    ret_opt = float(w_opt @ mu)
+    vol_opt = float(np.sqrt(max(float(w_opt @ cov @ w_opt), 0.0)))
+    sharpe = (ret_opt - rf) / vol_opt
+    return w_opt, ret_opt, vol_opt, sharpe
+
+
+prices = fetch_prices(TICKERS, period=PERIOD)
+_, cov_ann, rolling_vol, summary = compute_metrics(prices, rolling_window=ROLLING_WINDOW)
+
+mu_vec = summary["Rend. Annuo (%)"].values / 100.0
+cov_mat = cov_ann.values
+cols = list(prices.columns)
+
+validate_weight_bounds(len(cols), MIN_WEIGHT, MAX_WEIGHT)
+
+sim_vols, sim_rets, _ = simulate_random_portfolios(
+    mu_vec, cov_mat, n_portfolios=N_PORTFOLIOS, min_w=MIN_WEIGHT, max_w=MAX_WEIGHT, seed=SEED
+)
+
+r_min, r_max = feasible_return_range(mu_vec, MIN_WEIGHT, MAX_WEIGHT)
+targets = np.linspace(r_min, r_max, 60)
+frontier_vols = np.array([
+    optimize_constrained_target(mu_vec, cov_mat, float(t), MIN_WEIGHT, MAX_WEIGHT)[1] for t in targets
+])
+
+gmvp_idx = int(np.argmin(frontier_vols))
+eff_vols = frontier_vols[gmvp_idx:] * 100
+eff_rets = targets[gmvp_idx:] * 100
+
+w_ms, ret_ms, vol_ms, sharpe_ms = max_sharpe_constrained(mu_vec, cov_mat, rf=RF, min_w=MIN_WEIGHT, max_w=MAX_WEIGHT)
+
+display(summary.round(2))
+print(f"Max Sharpe -> Rendimento: {ret_ms:.2%} | Volatilità: {vol_ms:.2%} | Sharpe: {sharpe_ms:.2f}")
+for name, w in zip(cols, w_ms):
+    print(f"  {name:<10}: {w:6.2%}")
+
+
+plt.style.use("dark_background")
+fig, ax = plt.subplots(figsize=(7.5, 6.2), dpi=120)
+fig.patch.set_facecolor("#0b0d10")
+ax.set_facecolor("#0b0d10")
+
+ax.scatter(
+    sim_vols * 100,
+    sim_rets * 100,
+    s=5,
+    alpha=0.35,
+    color="#b8c0cc",
+    edgecolors="none",
+    label=f"{N_PORTFOLIOS:,} random portfolios",
+)
+
+ax.plot(
+    eff_vols,
+    eff_rets,
+    color="#8be36b",
+    linewidth=2.4,
+    zorder=4,
+    label="efficient frontier",
+)
+
+single_vols = np.sqrt(np.diag(cov_mat)) * 100
+ax.scatter(
+    single_vols,
+    mu_vec * 100,
+    s=38,
+    color="#ffffff",
+    zorder=5,
+    label="single assets",
+)
+for i, t_name in enumerate(cols):
+    ax.annotate(
+        f" {t_name}",
+        (single_vols[i], mu_vec[i] * 100),
+        color="#e5e7eb",
+        fontsize=8.5,
+        zorder=6,
+    )
+
+ax.scatter(
+    [vol_ms * 100],
+    [ret_ms * 100],
+    marker="*",
+    s=180,
+    color="#facc15",
+    zorder=7,
+    label=f"max sharpe ({sharpe_ms:.2f})",
+)
+
+ax.set_title(
+    f"{len(cols)} assets, w ∈ [{MIN_WEIGHT:.0%}, {MAX_WEIGHT:.0%}] ({PERIOD})",
+    loc="left",
+    fontsize=10,
+    color="#cbd5e1",
+    pad=10,
+)
+ax.set_xlabel("risk (volatility, %)", fontsize=10, color="#cbd5e1")
+ax.set_ylabel("expected return (%)", fontsize=10, color="#cbd5e1")
+ax.tick_params(colors="#94a3b8")
+ax.grid(True, color="#1e242b", linestyle="-", linewidth=0.7)
+
+leg = ax.legend(
+    loc="lower right",
+    frameon=True,
+    facecolor="#11151a",
+    edgecolor="#262e38",
+    fontsize=8.5,
+)
+for text in leg.get_texts():
+    text.set_color("#e2e8f0")
+
+plt.tight_layout()
+plt.show()
