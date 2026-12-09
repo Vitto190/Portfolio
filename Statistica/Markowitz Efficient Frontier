@@ -3,7 +3,7 @@ import pandas as pd
 import yfinance as yf
 from scipy.optimize import minimize
 import matplotlib.pyplot as plt
-
+#note to cahnge dislpay(summary.round(2)) to print(summary.round(2)) if ur not using jupyter notebook
 #note to add yfinance from pip install to kernel
 TICKERS = ["AAPL", "MSFT", "NVDA", "ENI.MI", "GLD"] #aggiungere tcikers
 PERIOD = "2y"           # in anni, possiamo mettere pure max 
